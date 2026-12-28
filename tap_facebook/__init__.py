@@ -47,11 +47,19 @@ API = None
 INSIGHTS_MAX_WAIT_TO_START_SECONDS = 5 * 60
 INSIGHTS_MAX_WAIT_TO_FINISH_SECONDS = 30 * 60
 INSIGHTS_MAX_ASYNC_SLEEP_SECONDS = 5 * 60
+# Page sizes tried (in order) when Meta answers a result page request with
+# HTTP 500 / code 1 "Please reduce the amount of data you're asking for".
+REDUCE_DATA_PAGE_SIZES = [10, 5, 2, 1]
 
 RESULT_RETURN_LIMIT = 100
 
 REQUEST_TIMEOUT = 300
 DEFAULT_PK_VALUE = "00:00:00 - 00:59:59"
+ADCREATIVE_BATCH_SIZE = 50
+
+DOF_ERROR_CODE = 100
+DOF_ERROR_SUBCODE = 2446211
+OBJECT_STORY_SPEC = 'object_story_spec'
 
 STREAMS = [
     'adcreative',
@@ -64,6 +72,7 @@ STREAMS = [
     'ads_insights_platform_and_device',
     'ads_insights_region',
     'ads_insights_dma',
+    'ads_insights_comscore_market',
     'ads_insights_hourly_advertiser',
     #'leads',
 ]
@@ -83,6 +92,7 @@ BOOKMARK_KEYS = {
     'ads_insights_platform_and_device': START_DATE_KEY,
     'ads_insights_region': START_DATE_KEY,
     'ads_insights_dma': START_DATE_KEY,
+    'ads_insights_comscore_market': START_DATE_KEY,
     'ads_insights_hourly_advertiser': START_DATE_KEY,
     'leads': CREATED_TIME_KEY,
 }
@@ -145,6 +155,16 @@ class TapFacebookException(Exception):
 
 class InsightsJobTimeout(TapFacebookException):
     pass
+
+class InsightsJobFailed(TapFacebookException):
+    """Raised when an async Insights job reports status as Failed """
+    pass
+
+# See https://developers.facebook.com/docs/graph-api/guides/error-handling/
+TRANSIENT_INSIGHTS_JOB_ERROR_CODES = {1, 2}
+
+RATE_LIMITED_INSIGHTS_JOB_ERROR_CODES = {4, 17, 341}
+INSIGHTS_RATE_LIMIT_PAUSE_SECONDS = 5 * 60
 
 def transform_datetime_string(dts):
     parsed_dt = dateutil.parser.parse(dts)
@@ -213,6 +233,8 @@ def retry_pattern(backoff_type, exception, **wait_gen_kwargs):
                     or exception.api_error_subcode() == 33
                     )
         elif isinstance(exception, InsightsJobTimeout):
+            return True
+        elif isinstance(exception, InsightsJobFailed):
             return True
         elif isinstance(exception, TypeError) and str(exception) == "string indices must be integers":
             return True
@@ -300,38 +322,123 @@ def batch_record_failure(response):
     so it fails the sync process.'''
     raise response.error()
 
+def is_dof_object_story_spec_error(error):
+    return (isinstance(error, FacebookRequestError)
+            and error.api_error_code() == DOF_ERROR_CODE
+            and error.api_error_subcode() == DOF_ERROR_SUBCODE)
+
+
+def creative_id_from_response(response):
+    '''A batch response only carries the call that produced it, e.g. relative_url
+    "<creative_id>?fields=..."; the creative id is the last path segment.'''
+    call = getattr(response, '_call', None) or {}
+    path = (call.get('relative_url') or '').split('?', 1)[0].strip('/')
+    return path.split('/')[-1] or None
+
+
+def adcreative_batch_record_failure(response, dof_creative_ids):
+    '''A failure callback for AdCreative batches. A creative whose object_story_spec is rejected is
+    remembered in dof_creative_ids (to be re-read without that field once all batches are done) instead
+    of failing the sync; any other error still raises.'''
+    error = response.error()
+    if is_dof_object_story_spec_error(error):
+        creative_id = creative_id_from_response(response)
+        if creative_id:
+            if creative_id not in dof_creative_ids:
+                dof_creative_ids.append(creative_id)
+            return
+    raise error
+
 # AdCreative is not an iterable stream as it uses the batch endpoint
 class AdCreative(Stream):
     '''
     doc: https://developers.facebook.com/docs/marketing-api/reference/adgroup/adcreatives/
     '''
 
-    # Added retry_pattern to handle AttributeError raised from api_batch.execute() below
-    @retry_pattern(backoff.expo, (FacebookRequestError, AttributeError), max_tries=5, factor=5)
-    def sync_batches(self, stream_objects):
+    def sync_batches(self, stream_objects, dof_creative_ids=None):
+        if dof_creative_ids is None:
+            dof_creative_ids = []
         refs = load_shared_schema_refs()
         schema = singer.resolve_schema_references(self.catalog_entry.schema.to_dict(), refs)
         transformer = Transformer(pre_hook=transform_date_hook)
 
-        # Create the initial batch
+        pending = []
+        iterator = iter(stream_objects)
+        while True:
+            try:
+                obj = self.next_creative(iterator)
+            except StopIteration:
+                break
+            pending.append(obj)
+            if len(pending) == ADCREATIVE_BATCH_SIZE:
+                self.execute_batch(pending, dof_creative_ids, schema, transformer)
+                pending = []
+
+        # Ensure the final batch is executed
+        if pending:
+            self.execute_batch(pending, dof_creative_ids, schema, transformer)
+
+    # Later pages are fetched lazily while iterating, so advancing the cursor is retried on its own.
+    # Pending objects and already executed batches are untouched by a retry.
+    @retry_pattern(backoff.expo, (Timeout, ConnectionError), max_tries=5, factor=2)
+    @retry_pattern(backoff.expo, (FacebookRequestError, TypeError, AttributeError), max_tries=5, factor=5)
+    def next_creative(self, iterator):
+        params = getattr(iterator, 'params', None)
+        after = params.get('after') if isinstance(params, dict) else None
+        finished = getattr(iterator, '_finished_iteration', None)
+        try:
+            return next(iterator)
+        except (FacebookRequestError, TypeError, AttributeError):
+            # A failure after the cursor advanced would make the retry skip a page
+            if isinstance(params, dict):
+                if after is None:
+                    params.pop('after', None)
+                else:
+                    params['after'] = after
+            if finished is not None:
+                iterator._finished_iteration = finished  # pylint: disable=protected-access
+            raise
+
+    # Retries only this batch (not the whole stream); AttributeError can be raised from api_batch.execute()
+    @retry_pattern(backoff.expo, (FacebookRequestError, AttributeError), max_tries=5, factor=5)
+    def execute_batch(self, objs, dof_creative_ids, schema, transformer):
         api_batch = API.new_batch()
-        batch_count = 0
-
-        # This loop syncs minimal fb objects
-        for obj in stream_objects:
-            # Execute and create a new batch for every 50 added
-            if batch_count % 50 == 0:
-                api_batch.execute()
-                api_batch = API.new_batch()
-
-            # Add a call to the batch with the full object
+        for obj in objs:
+            # Creatives already known to reject object_story_spec are synced separately at the end
+            if obj.get('id') in dof_creative_ids:
+                continue
             obj.api_get(fields=self.fields(),
                         batch=api_batch,
                         success=partial(batch_record_success, stream=self, transformer=transformer, schema=schema),
-                        failure=batch_record_failure)
-            batch_count += 1
+                        failure=partial(adcreative_batch_record_failure, dof_creative_ids=dof_creative_ids))
+        api_batch.execute()
 
-        # Ensure the final batch is executed
+    def sync_dof_creatives(self, dof_creative_ids):
+        '''Re-reads the creatives whose object_story_spec was rejected, without that field.'''
+        if not dof_creative_ids:
+            return
+
+        LOGGER.warning('Graph API rejected %s (error %s/%s) for ad creative(s) %s; syncing them without %s',
+                       OBJECT_STORY_SPEC, DOF_ERROR_CODE, DOF_ERROR_SUBCODE, dof_creative_ids, OBJECT_STORY_SPEC)
+
+        refs = load_shared_schema_refs()
+        schema = singer.resolve_schema_references(self.catalog_entry.schema.to_dict(), refs)
+        transformer = Transformer(pre_hook=transform_date_hook)
+        fields = [field for field in self.fields() if field != OBJECT_STORY_SPEC]
+
+        for start in range(0, len(dof_creative_ids), ADCREATIVE_BATCH_SIZE):
+            self.execute_dof_batch(dof_creative_ids[start:start + ADCREATIVE_BATCH_SIZE], fields, schema, transformer)
+
+    # Retries only this fallback batch, so batches already emitted are not fetched again
+    @retry_pattern(backoff.expo, (FacebookRequestError, AttributeError), max_tries=5, factor=5)
+    def execute_dof_batch(self, creative_ids, fields, schema, transformer):
+        api_batch = API.new_batch()
+        for creative_id in creative_ids:
+            adcreative.AdCreative(creative_id).api_get(
+                fields=fields,
+                batch=api_batch,
+                success=partial(batch_record_success, stream=self, transformer=transformer, schema=schema),
+                failure=batch_record_failure)
         api_batch.execute()
 
     key_properties = ['id']
@@ -344,7 +451,9 @@ class AdCreative(Stream):
 
     def sync(self):
         adcreatives = self.get_adcreatives()
-        self.sync_batches(adcreatives)
+        dof_creative_ids = []
+        self.sync_batches(adcreatives, dof_creative_ids)
+        self.sync_dof_creatives(dof_creative_ids)
 
 
 class Ads(IncrementalStream):
@@ -658,7 +767,7 @@ class AdsInsights(Stream):
     # these fields are not defined in the facebook_business library
     # Sending these fields is not allowed, but they are returned by the api
     invalid_insights_fields = ['impression_device', 'publisher_platform', 'platform_position',
-                               'age', 'gender', 'country', 'placement', 'region', 'dma', 'hourly_stats_aggregated_by_advertiser_time_zone']
+                               'age', 'gender', 'country', 'placement', 'region', 'dma', 'comscore_market', 'hourly_stats_aggregated_by_advertiser_time_zone']
     FACEBOOK_INSIGHTS_RETENTION_PERIOD = 37 # months
 
     # pylint: disable=no-member,unsubscriptable-object,attribute-defined-outside-init
@@ -722,7 +831,7 @@ class AdsInsights(Stream):
 
     @retry_pattern(backoff.expo, (Timeout, ConnectionError), max_tries=5, factor=2)
     # Added retry_pattern to handle AttributeError raised from requests call below
-    @retry_pattern(backoff.expo, (FacebookRequestError, InsightsJobTimeout, FacebookBadObjectError, TypeError, AttributeError), max_tries=5, factor=5)
+    @retry_pattern(backoff.expo, (FacebookRequestError, InsightsJobTimeout, InsightsJobFailed, FacebookBadObjectError, TypeError, AttributeError), max_tries=5, factor=5)
     def run_job(self, params):
         LOGGER.info('Starting adsinsights job with params %s', params)
         job = self.account.get_insights( # pylint: disable=no-member
@@ -749,11 +858,24 @@ class AdsInsights(Stream):
                 error_subcode = job.get('error_subcode')
                 error_user_title = job.get('error_user_title')
                 error_user_msg = job.get('error_user_msg')
-                raise TapFacebookException(
+                pretty_error_message = (
                     'Insights job {} failed. error_code={}, error_subcode={}, '
                     'error_user_title={}, error_user_msg={}, error_message={}'.format(
                         job_id, error_code, error_subcode,
                         error_user_title, error_user_msg, error_message))
+                if error_code in RATE_LIMITED_INSIGHTS_JOB_ERROR_CODES:
+                    # Rate-limited (e.g. "Application request limit reached"):
+                    LOGGER.info(
+                        'Insights job %s was rate limited. Pausing for %d seconds '
+                        'before scheduling a new job.', job_id, INSIGHTS_RATE_LIMIT_PAUSE_SECONDS)
+                    time.sleep(INSIGHTS_RATE_LIMIT_PAUSE_SECONDS)
+                    raise InsightsJobFailed(pretty_error_message)
+
+                if error_code in TRANSIENT_INSIGHTS_JOB_ERROR_CODES:
+                    # Transient/service-level failure (e.g. "Service temporarily unavailable")
+                    raise InsightsJobFailed(pretty_error_message)
+
+                raise TapFacebookException(pretty_error_message)
 
             if duration > INSIGHTS_MAX_WAIT_TO_START_SECONDS and percent_complete == 0:
                 pretty_error_message = ('Insights job {} did not start after {} seconds. ' +
@@ -775,6 +897,39 @@ class AdsInsights(Stream):
                 sleep_time = 2 * sleep_time
         return job
 
+    @staticmethod
+    def is_reduce_data_error(exc):
+        """True for Meta's HTTP 500 / code 1 'reduce the amount of data' error."""
+        return (isinstance(exc, FacebookRequestError)
+                and exc.http_status() == 500
+                and exc.api_error_code() == 1
+                and 'reduce the amount of data' in (exc.api_error_message() or ''))
+
+    def iter_job_results(self, job):
+        """
+        Iterate over the finished report's pages. If a page fails with the
+        'reduce the amount of data' error, re-request the same cursor with a
+        progressively smaller page size (facebook_business keeps the failed
+        page's 'after' cursor in cursor.params, so a retry re-fetches that page).
+        """
+        cursor = iter(job.get_result())
+        reductions = list(REDUCE_DATA_PAGE_SIZES)
+        while True:
+            try:
+                obj = next(cursor)
+            except StopIteration:
+                return
+            except FacebookRequestError as exc:
+                if not (self.is_reduce_data_error(exc) and reductions):
+                    raise
+                new_limit = reductions.pop(0)
+                LOGGER.warning('%s: Facebook asked to reduce the amount of data; '
+                               'retrying results page with limit=%d (%d reductions left)',
+                               self.name, new_limit, len(reductions))
+                cursor.params['limit'] = new_limit
+                continue
+            yield obj
+
     def __iter__(self):
         for params in self.job_params():
             with metrics.job_timer('insights'):
@@ -782,7 +937,7 @@ class AdsInsights(Stream):
 
             min_date_start_for_job = None
             count = 0
-            for obj in job.get_result():
+            for obj in self.iter_job_results(job):
                 count += 1
                 rec = obj.export_all_data()
                 if not min_date_start_for_job or rec['date_stop'] < min_date_start_for_job:
@@ -821,6 +976,8 @@ INSIGHTS_BREAKDOWNS_OPTIONS = {
                             'primary-keys': ['region']},
     'ads_insights_dma': {"breakdowns": ['dma'],
                          "primary-keys": ['dma']},
+    'ads_insights_comscore_market': {"breakdowns": ['comscore_market'],
+                                      "primary-keys": ['comscore_market']},
     'ads_insights_hourly_advertiser': {'breakdowns': ['hourly_stats_aggregated_by_advertiser_time_zone'],
                                        "primary-keys": ['hourly_stats_aggregated_by_advertiser_time_zone']},
 }
@@ -830,6 +987,16 @@ def initialize_stream(account, catalog_entry, state): # pylint: disable=too-many
 
     name = catalog_entry.stream
     stream_alias = catalog_entry.stream_alias
+
+    # Deprecation warning for DMA stream - skip sync to prevent API errors
+    if name == 'ads_insights_dma':
+        LOGGER.warning(
+            "DEPRECATION WARNING: The 'ads_insights_dma' stream is deprecated as of June 22, 2026. "
+            "Meta has removed DMA breakdown support. Please migrate to 'ads_insights_comscore_market' instead. "
+            "See https://www.facebook.com/business/help/709868688063859 for DMA to Comscore Market mapping. "
+            "Skipping sync for this stream to prevent API errors."
+        )
+        return None
 
     if name in INSIGHTS_BREAKDOWNS_OPTIONS:
         return AdsInsights(name, account, stream_alias, catalog_entry, state=state,
@@ -850,14 +1017,19 @@ def initialize_stream(account, catalog_entry, state): # pylint: disable=too-many
 
 def get_streams_to_sync(account, catalog, state):
     streams = []
+    dma_selected = False
     for stream in STREAMS:
         catalog_entry = next((s for s in catalog.streams if s.tap_stream_id == stream), None)
         if catalog_entry and catalog_entry.is_selected():
             # TODO: Don't need name and stream_alias since it's on catalog_entry
             name = catalog_entry.stream
             stream_alias = catalog_entry.stream_alias
-            streams.append(initialize_stream(account, catalog_entry, state))
-    return streams
+            initialized_stream = initialize_stream(account, catalog_entry, state)
+            if initialized_stream is None and name == 'ads_insights_dma':
+                dma_selected = True
+            elif initialized_stream is not None:
+                streams.append(initialized_stream)
+    return streams, dma_selected
 
 def transform_date_hook(data, typ, schema):
     if typ == 'string' and schema.get('format') == 'date-time' and isinstance(data, str):
@@ -866,7 +1038,7 @@ def transform_date_hook(data, typ, schema):
     return data
 
 def do_sync(account, catalog, state):
-    streams_to_sync = get_streams_to_sync(account, catalog, state)
+    streams_to_sync, dma_selected = get_streams_to_sync(account, catalog, state)
     refs = load_shared_schema_refs()
     for stream in streams_to_sync:
         LOGGER.info('Syncing %s, fields %s', stream.name, stream.fields())
@@ -894,6 +1066,14 @@ def do_sync(account, catalog, state):
                     else:
                         raise TapFacebookException('Unrecognized message {}'.format(message))
 
+    if dma_selected:
+        raise TapFacebookException(
+            "The 'ads_insights_dma' stream is no longer supported. "
+            "Meta removed DMA breakdown support on June 22, 2026. "
+            "Please deselect 'ads_insights_dma' and use 'ads_insights_comscore_market' instead. "
+            "See https://www.facebook.com/business/help/709868688063859 for DMA to Comscore Market mapping."
+        )
+
 
 def get_abs_path(path):
     return os.path.join(os.path.dirname(os.path.realpath(__file__)), path)
@@ -907,8 +1087,10 @@ def load_schema(stream):
 
 
 def initialize_streams_for_discovery(): # pylint: disable=invalid-name
-    return [initialize_stream(None, CatalogEntry(stream=name), None)
-            for name in STREAMS]
+    streams = [initialize_stream(None, CatalogEntry(stream=name), None)
+               for name in STREAMS]
+    # Filter out None values (e.g., deprecated streams that are skipped)
+    return [s for s in streams if s is not None]
 
 def discover_schemas():
     # Load Facebook's shared schemas
@@ -917,6 +1099,8 @@ def discover_schemas():
     result = {'streams': []}
     streams = initialize_streams_for_discovery()
     for stream in streams:
+        if stream is None:
+            continue
         LOGGER.info('Loading schema for %s', stream.name)
         schema = singer.resolve_schema_references(load_schema(stream), refs)
 

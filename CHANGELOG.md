@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.27.1
+  * Insights: when Meta returns HTTP 500 / code 1 ("Please reduce the amount of data you're asking for") while paging a finished async report, retry the same page cursor with a smaller `limit` (10, 5, 2, 1) instead of failing the sync.
+
+
+## 1.27.0
+  * `ad_creatives`: when the Graph API rejects `object_story_spec` for a creative (error 100/2446211), re-read only those creatives without that field instead of failing the sync.
+  * `ad_creatives`: retry only the failed batch (not the whole stream) on `FacebookRequestError`/`AttributeError`, and retry fetching later pages of the creatives cursor separately so pending objects are kept.
+  * Update and add unit tests for the above.
+
+## 1.26.1
+  * Retry Insights jobs that fail with a transient error_code.
+  * retry rate-limited job failures after a dedicated long cooldown pause (`INSIGHTS_RATE_LIMIT_PAUSE_SECONDS`, 5 minutes) on top of the normal backoff, before scheduling the new job.
+
+## 1.26.0
+  * Add `ads_insights_comscore_market` stream to replace deprecated DMA breakdown
+  * Deprecate `ads_insights_dma` stream (Meta removed DMA support on June 22, 2026) [#270](https://github.com/singer-io/tap-facebook/pull/270)
+  * Add deprecation warning when `ads_insights_dma` stream is selected
+  * Reference: https://developers.facebook.com/blog/post/2026/03/13/transitioning-to-comscore-markets-for-automotive-model-ads
+  * For DMA to Comscore Market mapping: https://www.facebook.com/business/help/709868688063859
+
 ## 1.25.2
   * Bump pendulum dependency from 1.2.0 to 3.2.0 [#269](https://github.com/singer-io/tap-facebook/pull/269)
   * Bump attrs dependency from 17.3.0 to 26.1.0
