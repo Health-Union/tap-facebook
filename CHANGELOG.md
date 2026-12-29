@@ -1,14 +1,23 @@
 # Changelog
 
+## 1.27.1
+  * Insights: when Meta returns HTTP 500 / code 1 ("Please reduce the amount of data you're asking for") while paging a finished async report, retry the same page cursor with a smaller `limit` (10, 5, 2, 1) instead of failing the sync.
+
 ## 1.27.0
-  * Add retry helper retry_on_adreport_job_not_ready_error (DATA-12015) to 
-  process frequently happened 400 error with the message "The
-    adreport job is not completed yet".
-  * Input parameters for this helper can be configured using config.json
+  * `ad_creatives`: when the Graph API rejects `object_story_spec` for a creative (error 100/2446211), re-read only those creatives without that field instead of failing the sync.
+  * `ad_creatives`: retry only the failed batch (not the whole stream) on `FacebookRequestError`/`AttributeError`, and retry fetching later pages of the creatives cursor separately so pending objects are kept.
+  * Add retry helper `retry_on_adreport_job_not_ready_error` (DATA-12015) to process the frequently occurring 400 error with the message "The adreport job is not completed yet". Input parameters for this helper can be configured using config.json.
+  * Update and add unit tests for the above.
+
+## 1.26.1
+  * Retry Insights jobs that fail with a transient error_code.
+  * Retry rate-limited job failures after a dedicated long cooldown pause (`INSIGHTS_RATE_LIMIT_PAUSE_SECONDS`, 5 minutes) on top of the normal backoff, before scheduling the new job.
 
 ## 1.26.0
-  * Add `ads_insights_comscore_market` stream using `breakdowns=comscore_market` (DATA-11906)
-  * Meta removed `breakdowns=dma` from the Ads Insights API on 2026-06-22; `ads_insights_dma` is retained for back-reference but will fail at runtime
+  * Add `ads_insights_comscore_market` stream using `breakdowns=comscore_market` (DATA-11906), to replace the deprecated DMA breakdown [#270](https://github.com/singer-io/tap-facebook/pull/270)
+  * Meta removed `breakdowns=dma` from the Ads Insights API on 2026-06-22; `ads_insights_dma` is deprecated — a warning is logged and the sync raises if it is still selected
+  * Reference: https://developers.facebook.com/blog/post/2026/03/13/transitioning-to-comscore-markets-for-automotive-model-ads
+  * For DMA to Comscore Market mapping: https://www.facebook.com/business/help/709868688063859
 
 ## 1.25.2
   * Bump pendulum dependency from 1.2.0 to 3.2.0 [#269](https://github.com/singer-io/tap-facebook/pull/269)
